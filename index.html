@@ -254,6 +254,10 @@
   .save:disabled{opacity:.4;cursor:not-allowed}
   .save.inc{background:var(--income)}
 
+  .syncbar{position:fixed;left:50%;bottom:calc(16px + env(safe-area-inset-bottom));transform:translateX(-50%);
+    background:var(--overdue);color:#fff;font-size:13px;padding:8px 14px;border-radius:999px;box-shadow:var(--shadow);
+    display:none;z-index:50;max-width:calc(100% - 32px);text-align:center}
+  .syncbar.show{display:block}
   .loading{text-align:center;padding:80px 20px;color:var(--muted)}
 
   /* Kullanıcı seçimi */
@@ -409,6 +413,7 @@
   <button class="save" id="saveBtn" disabled>Ekle</button>
 </div>
 
+<div class="syncbar" id="syncBar">Buluta kaydedilemedi · bağlantı gelince tekrar denenecek</div>
 <div class="scrim" id="confirmScrim"></div>
 <div class="confirm" id="confirmBox" role="dialog" aria-modal="true">
   <div class="confirm-msg" id="confirmMsg"></div>
@@ -540,19 +545,69 @@ function parseSafe(s){ if(s==null) return null; try{ return JSON.parse(s); }catc
 function lsGet(k){ try{ return hasLS ? localStorage.getItem(k) : null; }catch(e){ return null; } }
 function lsSet(k,v){ try{ if(hasLS) localStorage.setItem(k,v); }catch(e){} }
 
+/* ---------- Cihazlar arası birleştirme ----------
+   Her cihaz tüm belgeyi yazdığı için, kaydetmeden önce buluttaki kopyayla birleştirilir;
+   böylece diğer cihazda eklenenler silinmez. Silinenler _del listesinde tutulur. */
+// tekrar eden kalemler her cihazda farklı id ile üretilebilir → şablon+ay ile eşleştir
+const itemKey = i => i.templateId ? `t:${i.templateId}:${i.month}` : i.id;
+function mergeData(a, b){                  // a öncelikli (çakışmada a kazanır)
+  if(!b) return a; if(!a) return b;
+  const del = {...(b._del||{})};           // silinen anahtar → silinme zamanı
+  Object.entries(a._del||{}).forEach(([k,t])=>{ del[k]=Math.max(del[k]||0,t); });
+  const byKey = (list, keyFn, pfx) => {
+    const m = new Map();
+    (b[list]||[]).forEach(x=>m.set(keyFn(x),x));
+    (a[list]||[]).forEach(x=>m.set(keyFn(x),x));
+    // silindikten sonra yeniden eklenen (_t daha yeni) geri gelir
+    return [...m.entries()].filter(([k,x])=>!del[pfx+k] || (x._t||0)>del[pfx+k]).map(([,x])=>x);
+  };
+  return {
+    ...b, ...a,
+    instances: byKey("instances", itemKey, "i:"),
+    templates: byKey("templates", t=>t.id, "t:"),
+    categories: byKey("categories", c=>c.name, "c:"),
+    incomeCats: byKey("incomeCats", c=>c.name, "ic:"),
+    initialized: [...new Set([...(a.initialized||[]), ...(b.initialized||[])])],
+    _del: del,
+    _updatedAt: Math.max(a._updatedAt||0, b._updatedAt||0)
+  };
+}
+function markDeleted(k){ (data._del = data._del||{})[k] = Date.now(); }
+
+let dirty = false;                         // buluta henüz gönderilemeyen değişiklik var mı
+function setSyncState(ok){
+  dirty = !ok;
+  const el = document.getElementById("syncBar");
+  if(el) el.classList.toggle("show", !ok);
+}
+
+function normalize(){
+  data.templates = data.templates||[];
+  data.instances = data.instances||[];
+  data.initialized = data.initialized||[];
+  seedCategories();
+  data.instances.forEach(i=>{ if(!i.date) i.date = instDate(i.month, i.dueDay||1); });
+}
+
 async function save(){
   if(!user) return;
+  const key = dataKey();
   data._updatedAt = Date.now();           // en güncel kopya damgası
-  const json = JSON.stringify(data);
-  mem[dataKey()] = json;
-  lsSet(dataKey(), json);                  // yerel yedek her zaman yazılır
-  try{ await supaSet(dataKey(), json); }catch(e){ /* çevrimdışı: açılışta buluta gönderilecek */ }
+  lsSet(key, JSON.stringify(data));        // yerel yedek her zaman yazılır
+  try{
+    const rObj = parseSafe(await supaGet(key));
+    data = mergeData(data, rObj); normalize();
+    const json = JSON.stringify(data);
+    mem[key] = json; lsSet(key, json);
+    await supaSet(key, json);
+    setSyncState(true);
+  }catch(e){ setSyncState(false); /* çevrimdışı: geri dönünce tekrar denenecek */ }
 }
 
 async function load(){
   const key = dataKey();
-  let remote=null;
-  try{ remote = await supaGet(key); }catch(e){ remote=null; }     // çevrimdışıysa null
+  let remote=null, online=true;
+  try{ remote = await supaGet(key); }catch(e){ remote=null; online=false; }
   let local = lsGet(key) ?? mem[key] ?? null;
 
   // Taha: eski tek-kullanıcılı veriyi yalnızca her ikisi de boşsa taşı
@@ -564,23 +619,45 @@ async function load(){
   const rObj=parseSafe(remote), lObj=parseSafe(local);
   const rT=(rObj&&rObj._updatedAt)||0, lT=(lObj&&lObj._updatedAt)||0;
 
-  // en yeni damgalı kopyayı seç (offline eklenenler kaybolmaz)
-  let chosen;
-  if(rObj && lObj) chosen = (lT>rT) ? lObj : rObj;
-  else chosen = rObj || lObj || {templates:[],instances:[],initialized:[]};
+  // yerel ve bulut kopyası birleştirilir, çakışmada yeni olan kazanır
+  data = (lT>rT ? mergeData(lObj, rObj) : mergeData(rObj, lObj))
+         || {templates:[],instances:[],initialized:[]};
+  normalize();
 
-  data = chosen;
-  data.templates = data.templates||[];
-  data.instances = data.instances||[];
-  data.initialized = data.initialized||[];
-  seedCategories();
-  data.instances.forEach(i=>{ if(!i.date) i.date = instDate(i.month, i.dueDay||1); });
-
-  // yerel kopya buluttan yeniyse (çevrimdışı eklenmiş) buluta gönder
   const json = JSON.stringify(data);
   lsSet(key, json);
-  if(lObj && lT>rT){ try{ await supaSet(key, json); }catch(e){} }
+  // yerelde buluta gitmemiş değişiklik varsa gönder
+  if(!online) setSyncState(false);
+  else if(lObj && remote!==json){
+    try{ await supaSet(key, json); setSyncState(true); }catch(e){ setSyncState(false); }
+  } else setSyncState(true);
 }
+
+/* Uygulamaya geri dönülünce / belirli aralıklarla diğer cihazın değişikliklerini çek */
+let refreshing = false;
+async function refresh(){
+  if(!user || refreshing || document.hidden) return;
+  if(document.querySelector(".sheet.open, .confirm.open")) return; // form açıkken bozma
+  refreshing = true;
+  try{
+    if(dirty){ await save(); render(); return; }
+    const remote = await supaGet(dataKey());
+    const rObj = parseSafe(remote);
+    // saat farkına güvenme: içerik farklıysa bulutu (öncelikli) bizimkiyle birleştir
+    if(rObj && remote !== JSON.stringify(data)){
+      data = mergeData(rObj, data); normalize();
+      lsSet(dataKey(), JSON.stringify(data));
+      render();
+    }
+    setSyncState(true);
+  }catch(e){ /* çevrimdışı */ }
+  finally{ refreshing = false; }
+}
+document.addEventListener("visibilitychange", ()=>{ if(!document.hidden) refresh(); });
+window.addEventListener("focus", refresh);
+window.addEventListener("pageshow", refresh);
+window.addEventListener("online", refresh);
+setInterval(refresh, 15000);
 
 /* ---------- Render ---------- */
 /* ---------- Hesaplama yardımcıları ---------- */
@@ -959,7 +1036,9 @@ document.getElementById("app").addEventListener("click", async (e)=>{
   if(sact){
     if(sact.dataset.act==="resetall"){
       if(await askConfirm("Tüm veriler silinsin mi? Bu işlem geri alınamaz.","Sıfırla")){
-        data={templates:[],instances:[],initialized:[]}; seedCategories(); selDate=null;
+        data.instances.forEach(i=>markDeleted("i:"+itemKey(i)));
+        data.templates.forEach(t=>markDeleted("t:"+t.id));
+        data={templates:[],instances:[],initialized:[],_del:data._del}; seedCategories(); selDate=null;
         await save(); render();
       }
       return;
@@ -967,6 +1046,7 @@ document.getElementById("app").addEventListener("click", async (e)=>{
     if(sact.dataset.act==="delcat"){
       const name=sact.dataset.cat, type=sact.dataset.cattype;
       if(await askConfirm(`"${name}" kategorisi silinsin mi?`)){
+        markDeleted((type==="income"?"ic:":"c:")+name);
         if(type==="income") data.incomeCats=data.incomeCats.filter(c=>c.name!==name);
         else data.categories=data.categories.filter(c=>c.name!==name);
         await save(); render();
@@ -992,6 +1072,7 @@ document.getElementById("app").addEventListener("click", async (e)=>{
     if(inst.templateId) msg = `"${inst.title}" bu aydan silinsin mi? (Tekrar eden kalem; sonraki aylar etkilenmez.)`;
     else if(inst.installmentCount) msg = `"${inst.title}" ${inst.installmentNo}/${inst.installmentCount} taksiti silinsin mi?`;
     if(await askConfirm(msg)){
+      markDeleted("i:"+itemKey(inst));
       data.instances = data.instances.filter(i=>i.id!==id);
       await save(); render();
     }
@@ -1081,7 +1162,10 @@ function addCustomCategory(){
   if(!name) return;
   const list=catList(form.type);
   let cat=list.find(c=>c.name.toLowerCase()===name.toLowerCase());
-  if(!cat){ cat={name,color:nextCatColor(list)}; list.push(cat); save(); }
+  if(!cat){
+    cat={name,color:nextCatColor(list),_t:Date.now()}; list.push(cat); // _t: silinmişse geri getirir
+    save();
+  }
   form.category=cat.name; inp.value=""; buildCats();
 }
 function validate(){
