@@ -1,0 +1,23 @@
+# Supabase ücretsiz planı 7 gün işlem görmeyen projeyi askıya alıyor.
+# Bu görev 3 günde bir veritabanından küçük bir okuma yaparak projeyi canlı tutar.
+name: Supabase canlı tut
+
+on:
+  schedule:
+    - cron: "17 6 */3 * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Veritabanını yokla
+        env:
+          SUPA_URL: https://pgodgnqznrudmibbvhiz.supabase.co
+          SUPA_KEY: sb_publishable_wESW9k3pYsN3bD4IoCc_bw_MCaCKBwS
+        run: |
+          code=$(curl -s -o /dev/null -w "%{http_code}" --retry 3 --retry-delay 20 \
+            "$SUPA_URL/rest/v1/mali_durumu?select=key&limit=1" \
+            -H "apikey: $SUPA_KEY" -H "Authorization: Bearer $SUPA_KEY")
+          echo "HTTP $code"
+          [ "$code" = "200" ] || { echo "::error::Supabase yanıt vermedi (askıya alınmış olabilir)"; exit 1; }
